@@ -457,6 +457,7 @@
           <button data-tab="financeiro">Financeiro & Relatórios</button>
           <button data-tab="configuracoes">Configurações</button>
         </nav>
+        <button type="button" id="btn-sync-topo" class="btn btn-sm btn-secondary" onclick="sincronizarDaPlanilhaGoogle(true)" title="Sincronizar alterações e exclusões com a Planilha Google">Sincronizar</button>
         <button type="button" id="btn-tema" class="btn btn-sm btn-secondary" onclick="alternarTema()">Tema Escuro</button>
         <button type="button" class="btn btn-sm btn-danger" onclick="sairSistema()">Sair</button>
       </div>
@@ -1294,14 +1295,14 @@
           </div>
 
           <div>
-            <!-- NOVO BLOCO: BACKUP AUTOMÁTICO NO GOOGLE DRIVE PLANILHA -->
+            <!-- BLOCO: SINCRONIZAÇÃO & BACKUP NA PLANILHA GOOGLE DRIVE -->
             <div class="card" style="border-color: var(--success);">
               <h2>
-                <span>Backup Automático na Planilha Google Drive</span>
+                <span>Sincronização & Backup na Planilha Google Drive</span>
                 <span id="gdrive-status-badge" class="badge-status badge-warn">Não configurado</span>
               </h2>
               <p style="font-size:0.86rem;color:var(--muted);margin-bottom:12px;">
-                Cole a URL do <strong>Google Apps Script (Web App)</strong> da sua Planilha Google para enviar automaticamente Clientes, Estoque, Financeiro, Fechamentos e Precificações sempre que houver alteração.
+                Cole a URL do <strong>Google Apps Script (Web App)</strong> da sua Planilha Google para enviar e puxar alterações e exclusões (Clientes, Estoque, Financeiro, Fechamentos e Precificações) entre dispositivos.
               </p>
 
               <div class="form-grid" style="margin-bottom:10px;">
@@ -1310,10 +1311,10 @@
                   <input type="url" id="cfg-gdrive-url" placeholder="https://script.google.com/macros/s/SEU_CODIGO/exec" />
                 </div>
                 <div>
-                  <label>Envio Automático para a Planilha</label>
+                  <label>Sincronização Automática</label>
                   <select id="cfg-gdrive-auto">
-                    <option value="on" selected>Ativado (a cada alteração salva)</option>
-                    <option value="off">Desativado (apenas manual)</option>
+                    <option value="on" selected>Ativada (envia ao alterar/apagar e puxa ao abrir)</option>
+                    <option value="off">Desativada (apenas manual)</option>
                   </select>
                 </div>
                 <div>
@@ -1324,14 +1325,15 @@
 
               <div class="scanner-box" style="margin-bottom:12px;">
                 <div style="font-size:0.84rem;line-height:1.5;">
-                  <div><strong>Último envio para Planilha Google:</strong> <span id="cfg-gdrive-ultimo">Nenhum envio ainda</span></div>
+                  <div><strong>Última sincronização com Planilha Google:</strong> <span id="cfg-gdrive-ultimo">Nenhum envio ainda</span></div>
                   <div id="cfg-gdrive-msg" style="color:var(--muted);font-size:0.8rem;margin-top:4px;"></div>
                 </div>
               </div>
 
               <div class="actions">
-                <button type="button" class="btn btn-success" onclick="salvarConfigGoogleSheets(true)">Salvar & Enviar Agora</button>
-                <button type="button" class="btn" onclick="enviarBackupGoogleSheets(true)">Subir Backup Agora</button>
+                <button type="button" class="btn btn-success" onclick="salvarConfigGoogleSheets(true)">Salvar & Sincronizar Agora</button>
+                <button type="button" class="btn" onclick="sincronizarDaPlanilhaGoogle(true)">Puxar da Planilha Agora</button>
+                <button type="button" class="btn btn-secondary" onclick="enviarBackupGoogleSheets(true)">Enviar para Planilha</button>
                 <button type="button" class="btn btn-secondary" onclick="abrirPlanilhaGoogle()">Abrir Planilha</button>
                 <button type="button" class="btn btn-secondary" onclick="exportarCSVPlanilha()">Baixar Planilha (.csv)</button>
               </div>
@@ -1437,7 +1439,8 @@
       lancamentos: [],
       fechamentosMensais: [],
       precificacoes: [],
-      osCounter: 1
+      osCounter: 1,
+      atualizadoEm: ""
     };
     let autoBackupCfg = { ativo: true, downloadMin: 0 };
     let gdriveCfg = {
@@ -1483,6 +1486,12 @@
         .trim();
     }
 
+    function parseTimestamp(iso) {
+      if (!iso) return 0;
+      const t = Date.parse(iso);
+      return Number.isNaN(t) ? 0 : t;
+    }
+
     // TEMA SEMPRE CLARO AO INICIAR
     function aplicarTemaInicialClaro() {
       document.body.classList.add("light-theme");
@@ -1521,7 +1530,11 @@
         sessionStorage.setItem(AUTH_SESSION_KEY, "1");
         document.getElementById("login-pass").value = "";
         verificarSessaoLogin();
-        renderInicio();
+        if (gdriveCfg.webhookUrl && gdriveCfg.autoSync) {
+          sincronizarDaPlanilhaGoogle(true);
+        } else {
+          renderInicio();
+        }
       } else {
         errBox.classList.add("visible");
       }
@@ -1561,7 +1574,7 @@
       alert("Login e senha atualizados com sucesso!");
     });
 
-    // INTEGRAÇÃO GOOGLE DRIVE PLANILHA (GOOGLE SHEETS WEBHOOK / APPS SCRIPT)
+    // INTEGRAÇÃO GOOGLE DRIVE PLANILHA (GOOGLE SHEETS WEBHOOK / APPS SCRIPT BIDIRECIONAL)
     function carregarConfigGoogleSheets() {
       try {
         const raw = localStorage.getItem(GDRIVE_CFG_KEY);
@@ -1612,7 +1625,7 @@
         if (!url) {
           return alert("Cole primeiro a URL do Apps Script (/exec) da sua Planilha Google.");
         }
-        enviarBackupGoogleSheets(true);
+        sincronizarCompletaGoogleSheets(true);
       } else {
         alert("Configuração da Planilha Google salva!");
       }
@@ -1623,7 +1636,79 @@
       if (gdriveDebounceTimer) clearTimeout(gdriveDebounceTimer);
       gdriveDebounceTimer = setTimeout(() => {
         enviarBackupGoogleSheets(false);
-      }, 1500);
+      }, 600);
+    }
+
+    function aplicarEstadoRemoto(dadosRemotos, atualizadoEmRemoto) {
+      if (!dadosRemotos || !Array.isArray(dadosRemotos.clientes) || !Array.isArray(dadosRemotos.produtos) || !Array.isArray(dadosRemotos.lancamentos)) {
+        return false;
+      }
+      db = {
+        acesso: Object.assign({ ...ACESSO_PADRAO }, dadosRemotos.acesso || {}),
+        empresa: Object.assign({ ...EMPRESA_PADRAO }, dadosRemotos.empresa || {}),
+        clientes: dadosRemotos.clientes,
+        produtos: dadosRemotos.produtos,
+        lancamentos: dadosRemotos.lancamentos,
+        fechamentosMensais: Array.isArray(dadosRemotos.fechamentosMensais) ? dadosRemotos.fechamentosMensais : [],
+        precificacoes: Array.isArray(dadosRemotos.precificacoes) ? dadosRemotos.precificacoes : [],
+        osCounter: Number(dadosRemotos.osCounter || 1),
+        atualizadoEm: atualizadoEmRemoto || dadosRemotos.atualizadoEm || new Date().toISOString()
+      };
+      localStorage.setItem(DB_KEY, JSON.stringify(db));
+      gravarSnapshotAutomatico(false, true);
+      preencherFormEmpresa();
+      preencherFormAcesso();
+      aplicarDadosEmpresaNaInterface();
+      renderClientes();
+      renderEstoque();
+      popularSelectsOS();
+      popularSelectsPedidosInicio();
+      renderResumoOS();
+      calcularPrecificacaoManual();
+      renderTabelaPrecificacao();
+      renderFinanceiro();
+      renderFechamentosMensais();
+      renderInicio();
+      atualizarResumoDBConfig();
+      return true;
+    }
+
+    async function sincronizarDaPlanilhaGoogle(silencioso = false) {
+      const url = (gdriveCfg.webhookUrl || "").trim();
+      const msgEl = document.getElementById("cfg-gdrive-msg");
+      if (!url) {
+        if (!silencioso) alert("Configure a URL do Apps Script da Planilha Google antes de sincronizar.");
+        return;
+      }
+
+      try {
+        if (msgEl && !silencioso) msgEl.textContent = "Buscando alterações e exclusões da Planilha Google...";
+        const sep = url.includes("?") ? "&" : "?";
+        const resp = await fetch(`${url}${sep}_t=${Date.now()}`, { method: "GET", cache: "no-store" });
+        const json = await resp.json();
+
+        if (!json || !json.ok || json.vazio || !json.estado) {
+          if (!silencioso) alert("A planilha ainda não possui dados salvos para sincronizar.");
+          return;
+        }
+
+        const estadoRemoto = json.estado;
+        const stampRemoto = parseTimestamp(estadoRemoto.atualizadoEm || json.atualizadoEm);
+        const stampLocal = parseTimestamp(db.atualizadoEm);
+
+        if (stampRemoto > stampLocal || !silencioso) {
+          aplicarEstadoRemoto(estadoRemoto.dados || estadoRemoto, estadoRemoto.atualizadoEm || json.atualizadoEm);
+          const agora = new Date().toLocaleString("pt-BR");
+          gdriveCfg.ultimoEnvio = agora;
+          localStorage.setItem(GDRIVE_CFG_KEY, JSON.stringify(gdriveCfg));
+          atualizarUIGoogleSheets();
+          if (msgEl) msgEl.textContent = `Sincronizado com a Planilha Google às ${agora}.`;
+          if (!silencioso) alert("Dados sincronizados da Planilha Google (alterações e exclusões aplicadas)!");
+        }
+      } catch (err) {
+        if (msgEl && !silencioso) msgEl.textContent = "Não foi possível puxar da planilha: " + err.message;
+        if (!silencioso) alert("Erro ao sincronizar da Planilha Google: " + err.message);
+      }
     }
 
     async function enviarBackupGoogleSheets(manual = false) {
@@ -1636,25 +1721,27 @@
         return;
       }
 
-      if (msgEl) msgEl.textContent = "Enviando dados para a Planilha Google Drive...";
+      if (msgEl) msgEl.textContent = "Enviando alterações e exclusões para a Planilha Google Drive...";
 
       const payload = {
-        versao: "2.5-gsheets",
+        versao: "2.6-gsheets-sync",
+        atualizadoEm: db.atualizadoEm || new Date().toISOString(),
         exportadoEm: new Date().toISOString(),
         automatico: !manual,
         dados: {
+          acesso: db.acesso,
           empresa: db.empresa,
           clientes: db.clientes,
           produtos: db.produtos,
           lancamentos: db.lancamentos,
           fechamentosMensais: db.fechamentosMensais,
           precificacoes: db.precificacoes,
-          osCounter: db.osCounter
+          osCounter: db.osCounter,
+          atualizadoEm: db.atualizadoEm || new Date().toISOString()
         }
       };
 
       try {
-        // mode: 'no-cors' evita bloqueio de CORS do Google Apps Script em arquivos HTML locais
         await fetch(url, {
           method: "POST",
           mode: "no-cors",
@@ -1668,8 +1755,8 @@
         atualizarUIGoogleSheets();
         atualizarResumoDBConfig();
 
-        if (msgEl) msgEl.textContent = `Backup enviado com sucesso às ${agora}.`;
-        if (manual) alert(`Backup enviado para a Planilha Google Drive (${agora})!`);
+        if (msgEl) msgEl.textContent = `Sincronizado com sucesso às ${agora}.`;
+        if (manual) alert(`Alterações e exclusões enviadas para a Planilha Google Drive (${agora})!`);
       } catch (err) {
         if (badge) {
           badge.textContent = "Erro no envio";
@@ -1677,6 +1764,15 @@
         }
         if (msgEl) msgEl.textContent = "Falha ao conectar com a URL informada: " + err.message;
         if (manual) alert("Erro ao enviar backup para a Planilha Google: " + err.message);
+      }
+    }
+
+    async function sincronizarCompletaGoogleSheets(manual = false) {
+      await enviarBackupGoogleSheets(false);
+      await sincronizarDaPlanilhaGoogle(false);
+      if (manual) {
+        const msgEl = document.getElementById("cfg-gdrive-msg");
+        if (msgEl) msgEl.textContent = `Configuração salva e sincronizada às ${new Date().toLocaleString("pt-BR")}.`;
       }
     }
 
@@ -1733,17 +1829,19 @@
       configurarTimerDownloadAutomatico();
     }
 
-    function gravarSnapshotAutomatico(forcar = false) {
+    function gravarSnapshotAutomatico(forcar = false, vindoDaNuvem = false) {
       if (!forcar && !autoBackupCfg.ativo) return;
       const agora = new Date().toLocaleString("pt-BR");
       const payload = {
-        versao: "2.5-auto",
+        versao: "2.6-auto",
         salvoEm: agora,
         dados: db
       };
       localStorage.setItem(AUTO_BACKUP_KEY, JSON.stringify(payload));
       ultimoAutoBackupHora = agora;
-      houveAlteracaoDesdeDownload = true;
+      if (!vindoDaNuvem) {
+        houveAlteracaoDesdeDownload = true;
+      }
     }
 
     function atualizarConfigAutoBackup() {
@@ -1804,9 +1902,11 @@
           lancamentos: dados.lancamentos,
           fechamentosMensais: Array.isArray(dados.fechamentosMensais) ? dados.fechamentosMensais : [],
           precificacoes: Array.isArray(dados.precificacoes) ? dados.precificacoes : [],
-          osCounter: Number(dados.osCounter || 1)
+          osCounter: Number(dados.osCounter || 1),
+          atualizadoEm: new Date().toISOString()
         };
         localStorage.setItem(DB_KEY, JSON.stringify(db));
+        agendarSyncGoogleSheets();
         preencherFormEmpresa();
         preencherFormAcesso();
         atualizarResumoDBConfig();
@@ -1827,6 +1927,7 @@
     }
 
     function salvarDB() {
+      db.atualizadoEm = new Date().toISOString();
       localStorage.setItem(DB_KEY, JSON.stringify(db));
       gravarSnapshotAutomatico(false);
       agendarSyncGoogleSheets();
@@ -1838,7 +1939,7 @@
       if (raw) {
         const parsed = JSON.parse(raw);
         db = Object.assign(
-          { acesso: { ...ACESSO_PADRAO }, empresa: { ...EMPRESA_PADRAO }, clientes: [], produtos: [], lancamentos: [], fechamentosMensais: [], precificacoes: [], osCounter: 1 },
+          { acesso: { ...ACESSO_PADRAO }, empresa: { ...EMPRESA_PADRAO }, clientes: [], produtos: [], lancamentos: [], fechamentosMensais: [], precificacoes: [], osCounter: 1, atualizadoEm: "" },
           parsed
         );
         db.acesso = Object.assign({ ...ACESSO_PADRAO }, db.acesso || {});
@@ -1856,7 +1957,8 @@
         db.lancamentos = [
           { id: crypto.randomUUID(), tipo: "entrada", cat: "Instalação Escapamento", desc: "Serviço inicial", valor: 260, custo: 140, data: hoje }
         ];
-        salvarDB();
+        db.atualizadoEm = new Date().toISOString();
+        localStorage.setItem(DB_KEY, JSON.stringify(db));
       }
     }
 
@@ -2296,7 +2398,7 @@
       const statusDown = autoBackupCfg.downloadMin > 0 ? `A cada ${autoBackupCfg.downloadMin} min` : "Desativado";
       const statusGdrive = gdriveCfg.webhookUrl ? (gdriveCfg.autoSync ? "Ativado" : "Manual") : "Não configurado";
       el.innerHTML = `
-        • Planilha Google Drive: <strong>${statusGdrive}</strong> (Último envio: <strong>${gdriveCfg.ultimoEnvio || "Nunca"}</strong>)<br>
+        • Planilha Google Drive: <strong>${statusGdrive}</strong> (Última sync: <strong>${gdriveCfg.ultimoEnvio || "Nunca"}</strong>)<br>
         • Backup automático local: <strong>${statusAuto}</strong> (Último: <strong>${statusHora}</strong>)<br>
         • Download periódico .json: <strong>${statusDown}</strong><br>
         • Empresa: <strong>${db.empresa?.nome || "Não configurada"}</strong><br>
@@ -2339,7 +2441,8 @@
     // BACKUP / RESTAURAÇÃO
     function exportarBackup(automatico = false) {
       const payload = {
-        versao: "2.5",
+        versao: "2.6",
+        atualizadoEm: db.atualizadoEm || new Date().toISOString(),
         exportadoEm: new Date().toISOString(),
         automatico: Boolean(automatico),
         dados: db
@@ -2373,7 +2476,8 @@
             lancamentos: dados.lancamentos,
             fechamentosMensais: Array.isArray(dados.fechamentosMensais) ? dados.fechamentosMensais : [],
             precificacoes: Array.isArray(dados.precificacoes) ? dados.precificacoes : [],
-            osCounter: Number(dados.osCounter || 1)
+            osCounter: Number(dados.osCounter || 1),
+            atualizadoEm: new Date().toISOString()
           };
           salvarDB();
           preencherFormEmpresa();
@@ -2399,11 +2503,14 @@
     function resetarSistema() {
       if (!confirm("Tem certeza que deseja apagar todos os dados salvos neste navegador?")) return;
       localStorage.removeItem(DB_KEY);
-      db = { acesso: { ...ACESSO_PADRAO }, empresa: { ...EMPRESA_PADRAO }, clientes: [], produtos: [], lancamentos: [], fechamentosMensais: [], precificacoes: [], osCounter: 1 };
+      db = { acesso: { ...ACESSO_PADRAO }, empresa: { ...EMPRESA_PADRAO }, clientes: [], produtos: [], lancamentos: [], fechamentosMensais: [], precificacoes: [], osCounter: 1, atualizadoEm: new Date().toISOString() };
       osItens = [];
       pedidoSimultaneo1 = [];
       pedidoSimultaneo2 = [];
       carregarDB();
+      db.atualizadoEm = new Date().toISOString();
+      localStorage.setItem(DB_KEY, JSON.stringify(db));
+      agendarSyncGoogleSheets();
       preencherFormEmpresa();
       preencherFormAcesso();
       renderClientes();
@@ -3241,7 +3348,7 @@
     carregarDB();
     carregarConfigAutoBackup();
     carregarConfigGoogleSheets();
-    gravarSnapshotAutomatico(true);
+    gravarSnapshotAutomatico(true, true);
     preencherFormEmpresa();
     preencherFormAcesso();
     atualizarResumoDBConfig();
@@ -3260,6 +3367,9 @@
     renderFechamentosMensais();
     renderInicio();
     verificarSessaoLogin();
+    if (gdriveCfg.webhookUrl && gdriveCfg.autoSync) {
+      sincronizarDaPlanilhaGoogle(true);
+    }
   </script>
 </body>
 </html>
